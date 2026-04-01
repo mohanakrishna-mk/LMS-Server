@@ -1,0 +1,120 @@
+# ╔══════════════════════════════════════════════════════════════╗
+# ║  LearnHub LMS — Local Development with Docker Compose      ║
+# ║                                                            ║
+# ║  Usage:                                                    ║
+# ║    docker-compose up -d          Start all services        ║
+# ║    docker-compose logs -f api    Stream API logs           ║
+# ║    docker-compose down           Stop all services         ║
+# ║    docker-compose down -v        Stop + delete volumes     ║
+# ╚══════════════════════════════════════════════════════════════╝
+
+version: '3.8'
+
+services:
+  # ─── PostgreSQL Database ───
+  postgres:
+    image: postgres:16-alpine
+    container_name: learnhub-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: learnhub_db
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres123
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ─── Redis Cache ───
+  redis:
+    image: redis:7-alpine
+    container_name: learnhub-redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ─── LearnHub API (Development Mode) ───
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: builder          # Use builder stage (has devDependencies + source)
+    container_name: learnhub-api
+    restart: unless-stopped
+    ports:
+      - "5000:5000"
+    environment:
+      NODE_ENV: development
+      PORT: 5000
+      DB_HOST: postgres        # Docker service name (not localhost)
+      DB_PORT: 5432
+      DB_NAME: learnhub_db
+      DB_USER: postgres
+      DB_PASSWORD: postgres123
+      REDIS_HOST: redis        # Docker service name
+      REDIS_PORT: 6379
+      JWT_SECRET: docker-dev-secret-change-in-prod
+      JWT_EXPIRES_IN: 60m
+      JWT_REFRESH_SECRET: docker-dev-refresh-secret
+      JWT_REFRESH_EXPIRES_IN: 7d
+      CORS_ORIGIN: http://localhost:5173
+    volumes:
+      # Mount source code for hot reload (dev only)
+      - ./src:/app/src
+      - ./uploads:/app/uploads
+    # Override CMD for development — use ts-node with hot reload
+    command: npx nodemon --exec ts-node -r tsconfig-paths/register src/index.ts
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  # ─── LearnHub API (Production Mode — for testing prod build locally) ───
+  api-prod:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: production       # Use production stage (compiled JS only)
+    container_name: learnhub-api-prod
+    restart: unless-stopped
+    ports:
+      - "5001:5000"            # Different port to avoid conflict with dev
+    environment:
+      NODE_ENV: production
+      PORT: 5000
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_NAME: learnhub_db
+      DB_USER: postgres
+      DB_PASSWORD: postgres123
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      JWT_SECRET: docker-prod-secret-change-in-real-prod
+      JWT_EXPIRES_IN: 60m
+      JWT_REFRESH_SECRET: docker-prod-refresh-secret
+      JWT_REFRESH_EXPIRES_IN: 7d
+      CORS_ORIGIN: http://localhost:5173
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    profiles:
+      - prod                   # Only starts with: docker-compose --profile prod up
+
+volumes:
+  postgres_data:
+  redis_data:

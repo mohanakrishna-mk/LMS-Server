@@ -1,0 +1,23 @@
+module.exports = {
+  apps: [{
+    name: 'learnhub-api',
+    script: './dist/index.js',
+    instances: 'max',
+    exec_mode: 'cluster',
+    max_memory_restart: '500M',
+    max_restarts: 10,
+    min_uptime: '10s',
+    restart_delay: 5000,
+    kill_timeout: 5000,
+    listen_timeout: 8000,
+    wait_ready: true,
+    error_file: './logs/error.log',
+    out_file: './logs/output.log',
+    log_date_format: 'YYYY-MM-DD HH:mm:ss Z',
+    merge_logs: true,
+    watch: false,
+    env: { NODE_ENV: 'development', PORT: 5000 },
+    env_staging: { NODE_ENV: 'staging', PORT: 5000 },
+    env_production: { NODE_ENV: 'production', PORT: 5000 },
+  }],
+};

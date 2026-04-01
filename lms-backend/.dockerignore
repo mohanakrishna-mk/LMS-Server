@@ -1,0 +1,11 @@
+node_modules
+dist
+.env
+logs/*.log
+uploads/*
+!uploads/.gitkeep
+.git
+.gitignore
+*.md
+docker-compose.yml
+.gitlab-ci.yml

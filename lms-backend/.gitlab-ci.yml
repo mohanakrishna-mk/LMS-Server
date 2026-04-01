@@ -1,0 +1,269 @@
+# ╔══════════════════════════════════════════════════════════════╗
+# ║  LearnHub LMS — GitLab CI/CD Pipeline                      ║
+# ║                                                            ║
+# ║  Pipeline: lint → test → build → deploy-staging → deploy   ║
+# ║                                                            ║
+# ║  Two deployment strategies:                                ║
+# ║    Strategy A: Docker → ECR → ECS (containerized)          ║
+# ║    Strategy B: SSH → EC2 → PM2 (direct deploy)             ║
+# ╚══════════════════════════════════════════════════════════════╝
+
+# ─── Global Variables ───
+variables:
+  NODE_IMAGE: node:22-alpine
+  DOCKER_IMAGE: docker:24
+  AWS_REGION: ap-south-1
+  ECR_REGISTRY: $AWS_ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com
+  ECR_REPO: learnhub-api
+  APP_NAME: learnhub-api
+  # EC2 deploy variables (Strategy B)
+  EC2_HOST: $EC2_HOST                # Set in GitLab CI/CD Variables
+  EC2_USER: ubuntu
+  DEPLOY_PATH: /home/ubuntu/learnhub-backend
+
+# ─── Pipeline Stages ───
+stages:
+  - lint
+  - test
+  - build
+  - deploy-staging
+  - deploy-production
+
+# ─── Cache node_modules across jobs ───
+cache:
+  key: ${CI_COMMIT_REF_SLUG}
+  paths:
+    - node_modules/
+
+# ═══════════════════════════════════════════
+# STAGE 1: Lint
+# ═══════════════════════════════════════════
+lint:
+  stage: lint
+  image: $NODE_IMAGE
+  script:
+    - npm ci
+    - npx tsc --noEmit                    # Type-check without emitting files
+  only:
+    - merge_requests
+    - main
+    - develop
+
+# ═══════════════════════════════════════════
+# STAGE 2: Test
+# ═══════════════════════════════════════════
+test:
+  stage: test
+  image: $NODE_IMAGE
+  services:
+    - name: postgres:16-alpine
+      alias: test-db
+      variables:
+        POSTGRES_DB: learnhub_test
+        POSTGRES_USER: postgres
+        POSTGRES_PASSWORD: testpass
+    - name: redis:7-alpine
+      alias: test-redis
+  variables:
+    NODE_ENV: test
+    DB_HOST: test-db
+    DB_PORT: "5432"
+    DB_NAME: learnhub_test
+    DB_USER: postgres
+    DB_PASSWORD: testpass
+    REDIS_HOST: test-redis
+    REDIS_PORT: "6379"
+    JWT_SECRET: test-secret
+    JWT_REFRESH_SECRET: test-refresh-secret
+  script:
+    - npm ci
+    - npm run build
+    # - npm test                          # Uncomment when tests are added
+    - echo "✅ Build successful — TypeScript compiles cleanly"
+  only:
+    - merge_requests
+    - main
+    - develop
+
+# ═══════════════════════════════════════════
+# STAGE 3: Build Docker Image & Push to ECR
+# ═══════════════════════════════════════════
+build-docker:
+  stage: build
+  image: $DOCKER_IMAGE
+  services:
+    - docker:24-dind
+  variables:
+    DOCKER_TLS_CERTDIR: "/certs"
+  before_script:
+    # Login to AWS ECR
+    - apk add --no-cache aws-cli
+    - aws ecr get-login-password --region $AWS_REGION | docker login --username AWS --password-stdin $ECR_REGISTRY
+  script:
+    # Build with commit SHA tag + latest tag
+    - docker build -t $ECR_REGISTRY/$ECR_REPO:$CI_COMMIT_SHA .
+    - docker tag $ECR_REGISTRY/$ECR_REPO:$CI_COMMIT_SHA $ECR_REGISTRY/$ECR_REPO:latest
+
+    # Push both tags
+    - docker push $ECR_REGISTRY/$ECR_REPO:$CI_COMMIT_SHA
+    - docker push $ECR_REGISTRY/$ECR_REPO:latest
+
+    - echo "✅ Docker image pushed — $ECR_REGISTRY/$ECR_REPO:$CI_COMMIT_SHA"
+  only:
+    - main
+    - develop
+
+# ═══════════════════════════════════════════
+# STAGE 4A: Deploy to Staging (EC2 + PM2)
+# ═══════════════════════════════════════════
+deploy-staging:
+  stage: deploy-staging
+  image: $NODE_IMAGE
+  environment:
+    name: staging
+    url: https://staging-api.learnhub.com
+  before_script:
+    # Setup SSH key (stored in GitLab CI/CD Variables as SSH_PRIVATE_KEY)
+    - apk add --no-cache openssh-client
+    - mkdir -p ~/.ssh
+    - echo "$SSH_PRIVATE_KEY" > ~/.ssh/id_rsa
+    - chmod 600 ~/.ssh/id_rsa
+    - ssh-keyscan -H $STAGING_HOST >> ~/.ssh/known_hosts 2>/dev/null
+  script:
+    - |
+      ssh $EC2_USER@$STAGING_HOST << 'DEPLOY_SCRIPT'
+        set -e
+        echo "🚀 Starting staging deployment..."
+
+        cd /home/ubuntu/learnhub-backend
+
+        # Pull latest code
+        git fetch origin develop
+        git checkout develop
+        git pull origin develop
+
+        # Install dependencies
+        npm ci --production=false
+
+        # Build TypeScript → JavaScript
+        npm run build
+
+        # Run database migrations (safe — alter only, no drops)
+        npm run migrate
+
+        # Zero-downtime reload with PM2
+        pm2 reload ecosystem.config.js --env staging
+
+        # Save PM2 process list (survives reboot)
+        pm2 save
+
+        # Health check
+        sleep 3
+        curl -sf http://localhost:5000/api/health || { echo "❌ Health check failed!"; exit 1; }
+
+        echo "✅ Staging deployment complete!"
+      DEPLOY_SCRIPT
+  only:
+    - develop
+  when: manual                           # Requires manual trigger for staging
+
+# ═══════════════════════════════════════════
+# STAGE 4B: Deploy to Production (EC2 + PM2)
+# ═══════════════════════════════════════════
+deploy-production:
+  stage: deploy-production
+  image: $NODE_IMAGE
+  environment:
+    name: production
+    url: https://api.learnhub.com
+  before_script:
+    - apk add --no-cache openssh-client
+    - mkdir -p ~/.ssh
+    - echo "$SSH_PRIVATE_KEY" > ~/.ssh/id_rsa
+    - chmod 600 ~/.ssh/id_rsa
+    - ssh-keyscan -H $EC2_HOST >> ~/.ssh/known_hosts 2>/dev/null
+  script:
+    - |
+      ssh $EC2_USER@$EC2_HOST << 'DEPLOY_SCRIPT'
+        set -e
+        echo "🚀 Starting production deployment..."
+
+        cd /home/ubuntu/learnhub-backend
+
+        # Pull latest code from main branch
+        git fetch origin main
+        git checkout main
+        git pull origin main
+
+        # Install production dependencies only
+        npm ci --omit=dev
+
+        # Build TypeScript → JavaScript
+        npm run build
+
+        # Run safe migration
+        npm run migrate
+
+        # ── Zero-Downtime Reload ──
+        # This is the key command — PM2 does rolling restart:
+        # 1. Spawns new worker with new code
+        # 2. New worker connects to DB, calls process.send('ready')
+        # 3. PM2 routes traffic to new worker
+        # 4. Sends SIGTERM to old worker
+        # 5. Old worker drains requests, closes connections, exits
+        # 6. Repeats for each worker
+        pm2 reload ecosystem.config.js --env production
+
+        # Save PM2 state
+        pm2 save
+
+        # Wait for workers to be ready
+        sleep 5
+
+        # Health check
+        HTTP_STATUS=$(curl -s -o /dev/null -w "%{http_code}" http://localhost:5000/api/health)
+        if [ "$HTTP_STATUS" != "200" ]; then
+          echo "❌ Health check failed! Status: $HTTP_STATUS"
+          echo "Rolling back..."
+          git checkout HEAD~1
+          npm run build
+          pm2 reload ecosystem.config.js --env production
+          exit 1
+        fi
+
+        echo "✅ Production deployment complete!"
+        pm2 list
+      DEPLOY_SCRIPT
+  only:
+    - main
+  when: manual                           # ALWAYS manual for production
+
+# ═══════════════════════════════════════════
+# ALTERNATIVE: Deploy via ECS (Containerized)
+# ═══════════════════════════════════════════
+# Uncomment this block to deploy via ECS instead of EC2 + PM2
+#
+# deploy-ecs-production:
+#   stage: deploy-production
+#   image: amazon/aws-cli:2.15.0
+#   environment:
+#     name: production
+#     url: https://api.learnhub.com
+#   script:
+#     # Force new deployment with the latest image
+#     - aws ecs update-service
+#         --cluster learnhub-cluster
+#         --service learnhub-api-service
+#         --force-new-deployment
+#         --region $AWS_REGION
+#
+#     # Wait for deployment to stabilize
+#     - aws ecs wait services-stable
+#         --cluster learnhub-cluster
+#         --services learnhub-api-service
+#         --region $AWS_REGION
+#
+#     - echo "✅ ECS deployment complete!"
+#   only:
+#     - main
+#   when: manual
