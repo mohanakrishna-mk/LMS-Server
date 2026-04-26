@@ -1,0 +1,35 @@
+version: '3.8'
+
+services:
+  # ─── Dev Mode: Vite dev server with hot reload ───
+  frontend-dev:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: builder
+    container_name: learnhub-frontend-dev
+    ports:
+      - "5173:5173"
+    volumes:
+      - ./src:/app/src
+      - ./public:/app/public
+      - ./index.html:/app/index.html
+    environment:
+      - VITE_API_URL=http://localhost:5000/api/v1
+    command: npx vite --host 0.0.0.0
+    profiles:
+      - dev
+
+  # ─── Prod Mode: Nginx serving built files ───
+  frontend-prod:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: production
+      args:
+        VITE_API_URL: http://localhost:5000/api/v1
+    container_name: learnhub-frontend-prod
+    ports:
+      - "3000:80"
+    profiles:
+      - prod

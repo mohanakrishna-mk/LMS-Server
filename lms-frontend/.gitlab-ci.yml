@@ -1,0 +1,159 @@
+# ╔══════════════════════════════════════════════════════════════╗
+# ║  LearnHub Frontend — GitLab CI/CD Pipeline                  ║
+# ║                                                            ║
+# ║  Pipeline: lint → build → deploy-staging → deploy-prod     ║
+# ║  Deploy: SSH → EC2 → build → copy to /var/www → reload     ║
+# ╚══════════════════════════════════════════════════════════════╝
+
+variables:
+  NODE_IMAGE: node:22-alpine
+  DEPLOY_PATH: /var/www/learnhub
+  EC2_USER: ubuntu
+
+stages:
+  - lint
+  - build
+  - deploy-staging
+  - deploy-production
+
+cache:
+  key: ${CI_COMMIT_REF_SLUG}
+  paths:
+    - node_modules/
+
+# ═══════════════════════════════════════════
+# STAGE 1: Lint + Type Check
+# ═══════════════════════════════════════════
+lint:
+  stage: lint
+  image: $NODE_IMAGE
+  script:
+    - npm ci
+    - npx tsc --noEmit
+  only:
+    - merge_requests
+    - main
+    - develop
+
+# ═══════════════════════════════════════════
+# STAGE 2: Build
+# ═══════════════════════════════════════════
+build:
+  stage: build
+  image: $NODE_IMAGE
+  script:
+    - npm ci
+    - VITE_API_URL=$VITE_API_URL npm run build
+    - echo "Build size:" && du -sh dist/
+  artifacts:
+    paths:
+      - dist/
+    expire_in: 1 hour
+  only:
+    - main
+    - develop
+
+# ═══════════════════════════════════════════
+# STAGE 3: Deploy to Staging (EC2 + Nginx)
+# ═══════════════════════════════════════════
+deploy-staging:
+  stage: deploy-staging
+  image: $NODE_IMAGE
+  environment:
+    name: staging
+    url: https://staging.learnhub.com
+  dependencies:
+    - build                              # Gets dist/ artifact from build stage
+  before_script:
+    - apk add --no-cache openssh-client rsync
+    - mkdir -p ~/.ssh
+    - echo "$SSH_PRIVATE_KEY" > ~/.ssh/id_rsa
+    - chmod 600 ~/.ssh/id_rsa
+    - ssh-keyscan -H $STAGING_HOST >> ~/.ssh/known_hosts 2>/dev/null
+  script:
+    # Sync built files to EC2 (rsync = only changed files, fast)
+    - rsync -avz --delete dist/ $EC2_USER@$STAGING_HOST:$DEPLOY_PATH/dist/
+
+    # Copy Nginx config if changed
+    - rsync -avz nginx/learnhub.conf $EC2_USER@$STAGING_HOST:/tmp/learnhub.conf
+
+    # Apply Nginx config and reload
+    - |
+      ssh $EC2_USER@$STAGING_HOST << 'DEPLOY'
+        # Copy Nginx config (needs sudo)
+        sudo cp /tmp/learnhub.conf /etc/nginx/sites-available/learnhub
+
+        # Create symlink if not exists
+        sudo ln -sf /etc/nginx/sites-available/learnhub /etc/nginx/sites-enabled/learnhub
+
+        # Test Nginx config
+        sudo nginx -t || { echo "❌ Nginx config invalid!"; exit 1; }
+
+        # Reload Nginx (zero-downtime)
+        sudo systemctl reload nginx
+
+        echo "✅ Staging frontend deployed!"
+      DEPLOY
+  only:
+    - develop
+  when: manual
+
+# ═══════════════════════════════════════════
+# STAGE 4: Deploy to Production (EC2 + Nginx)
+# ═══════════════════════════════════════════
+deploy-production:
+  stage: deploy-production
+  image: $NODE_IMAGE
+  environment:
+    name: production
+    url: https://learnhub.com
+  dependencies:
+    - build
+  before_script:
+    - apk add --no-cache openssh-client rsync
+    - mkdir -p ~/.ssh
+    - echo "$SSH_PRIVATE_KEY" > ~/.ssh/id_rsa
+    - chmod 600 ~/.ssh/id_rsa
+    - ssh-keyscan -H $EC2_HOST >> ~/.ssh/known_hosts 2>/dev/null
+  script:
+    # Sync built files
+    - rsync -avz --delete dist/ $EC2_USER@$EC2_HOST:$DEPLOY_PATH/dist/
+
+    # Copy Nginx config + reload
+    - rsync -avz nginx/learnhub.conf $EC2_USER@$EC2_HOST:/tmp/learnhub.conf
+    - |
+      ssh $EC2_USER@$EC2_HOST << 'DEPLOY'
+        sudo cp /tmp/learnhub.conf /etc/nginx/sites-available/learnhub
+        sudo ln -sf /etc/nginx/sites-available/learnhub /etc/nginx/sites-enabled/learnhub
+        sudo nginx -t || { echo "❌ Nginx config invalid!"; exit 1; }
+        sudo systemctl reload nginx
+
+        # Verify — check if index.html is served
+        HTTP_STATUS=$(curl -s -o /dev/null -w "%{http_code}" http://localhost/)
+        if [ "$HTTP_STATUS" != "200" ]; then
+          echo "❌ Health check failed! Status: $HTTP_STATUS"
+          exit 1
+        fi
+
+        echo "✅ Production frontend deployed!"
+      DEPLOY
+  only:
+    - main
+  when: manual
+
+# ═══════════════════════════════════════════
+# EC2 SETUP INSTRUCTIONS (Run once on server)
+# ═══════════════════════════════════════════
+# 1. Install Nginx:
+#    sudo apt update && sudo apt install -y nginx
+#
+# 2. Create web root:
+#    sudo mkdir -p /var/www/learnhub/dist
+#    sudo chown -R ubuntu:ubuntu /var/www/learnhub
+#
+# 3. Setup SSL with Certbot:
+#    sudo apt install -y certbot python3-certbot-nginx
+#    sudo certbot --nginx -d learnhub.com -d www.learnhub.com
+#
+# 4. Add SSH key for GitLab runner:
+#    echo "$GITLAB_RUNNER_PUBLIC_KEY" >> ~/.ssh/authorized_keys
